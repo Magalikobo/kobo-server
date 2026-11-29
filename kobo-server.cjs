@@ -100,6 +100,7 @@ const codeAmiIndex = {};
 const creationsEnCours = new Set();   // sockets dont la création de salon est en cours (anti-doublon)
 // Un code ami est comparé sans tenir compte des majuscules ni des espaces
 function normaliserCodeAmi(c) { return String(c || '').trim().toUpperCase(); }
+const DELAI_KOBO_MS = 2500;   // temps laissé au joueur qui vient de jouer pour déclarer Kobo, avant que le tour suivant ne commence
 
 // ═══════════════════════════════════════════════════════════
 // HELPERS
@@ -222,6 +223,26 @@ function prochainTour(salonCode) {
   if (!salon || !salon.partie) return;
   const p = salon.partie;
   const idPrecedent = salon.joueurs[p.tourIdx].id;   // le joueur dont le tour se termine
+  // Comme en solo : quelques secondes pour déclarer Kobo en FIN de tour, AVANT que le tour suivant ne commence
+  if (!p.dernierTour && io.sockets.sockets.get(idPrecedent)) {
+    if (p.timerTour) clearTimeout(p.timerTour);
+    p.koboFenetre = idPrecedent;
+    io.to(salonCode).emit('fin_de_tour', { joueurId: idPrecedent, delai: DELAI_KOBO_MS });
+    p.timerTour = setTimeout(() => {
+      p.timerTour = null;
+      if (!salons[salonCode] || salons[salonCode].etat === 'terminee') return;
+      executerChangementTour(salonCode);
+    }, DELAI_KOBO_MS);
+    return;
+  }
+  executerChangementTour(salonCode);
+}
+
+function executerChangementTour(salonCode) {
+  const salon = salons[salonCode];
+  if (!salon || !salon.partie) return;
+  const p = salon.partie;
+  if (p.timerTour) { clearTimeout(p.timerTour); p.timerTour = null; }
 
   // Passer au joueur suivant (actif)
   let next = (p.tourIdx + 1) % salon.joueurs.length;
@@ -244,7 +265,7 @@ function prochainTour(salonCode) {
   }
 
   // Le joueur dont le tour vient de finir peut encore déclarer Kobo tant que le suivant n'a pas pioché
-  p.koboFenetre = p.dernierTour ? null : idPrecedent;
+  p.koboFenetre = null;   // la fenêtre de Kobo de fin de tour est terminée
   io.to(salonCode).emit('tour_change', {
     tourDe: salon.joueurs[p.tourIdx].id,
     defausseTop: p.defausse[p.defausse.length - 1] || null,
@@ -350,6 +371,7 @@ function nouvelleManche(salonCode) {
   p.koboDeclarant = null;
   p.koboAuto = false;
   p.koboFenetre = null;
+  if (p.timerTour) { clearTimeout(p.timerTour); p.timerTour = null; }
   p.dernierTour = false;
   p.dernierTourJoue = new Set();
 
@@ -544,6 +566,7 @@ io.on('connection', (socket) => {
     const salon = salons[j.salonCode];
     if (!salon || !salon.partie) return;
     const p = salon.partie;
+    if (p.timerTour) { socket.emit('erreur', { msg: 'Le tour suivant va commencer, patientez un instant.' }); return; }
 
     // Vérifier que c'est bien son tour
     if (salon.joueurs[p.tourIdx].id !== socket.id) {
@@ -581,6 +604,7 @@ io.on('connection', (socket) => {
     const salon = salons[j.salonCode];
     if (!salon || !salon.partie) return;
     const p = salon.partie;
+    if (p.timerTour) { socket.emit('erreur', { msg: 'Le tour suivant va commencer, patientez un instant.' }); return; }
 
     if (salon.joueurs[p.tourIdx].id !== socket.id) {
       socket.emit('erreur', { msg: "Ce n'est pas votre tour." }); return;
@@ -790,15 +814,15 @@ io.on('connection', (socket) => {
     p.dernierTour = true;
     p.dernierTourJoue.add(socket.id); // Le déclarant n'a plus de tour
     p.koboFenetre = null;
+    if (p.timerTour) { clearTimeout(p.timerTour); p.timerTour = null; }   // Kobo pendant la fenêtre : le tour suivant démarre tout de suite
 
     io.to(j.salonCode).emit('kobo_declare', {
       joueurId: socket.id,
       pseudo: j.pseudo,
     });
 
-    // Début de tour : on passe la main. Fin de tour : la main est déjà passée au joueur suivant,
-    // qui joue son dernier tour.
-    if (monTour) prochainTour(j.salonCode);
+    // Les autres joueurs jouent maintenant leur dernier tour (début OU fin de tour, le Kobo est déjà déclaré)
+    prochainTour(j.salonCode);
   });
 
   // ── POUVOIR 9 (regarder sa propre carte) ─────────────────
