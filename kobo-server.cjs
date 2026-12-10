@@ -168,6 +168,7 @@ function demarrerPartie(salonCode) {
   const salon = salons[salonCode];
   if (!salon) return;
 
+  if (salon.partie && salon.partie.timerTour) { clearTimeout(salon.partie.timerTour); }   // aucun minuteur de l'ancienne partie
   const deck = genererDeck();
   salon.etat = 'en_cours';
 
@@ -184,7 +185,8 @@ function demarrerPartie(salonCode) {
 
   for (const j of salon.joueurs) {
     j.slots = [deck.pop(), deck.pop(), deck.pop(), deck.pop()];
-    j.score = j.score || 0;
+    j.score = 0;            // NOUVELLE partie : les compteurs repartent à zéro (avant, ceux de la partie précédente restaient)
+    j.eliminee = false;     // et plus personne n'est éliminé
     j.slotsVus = new Set([2, 3]); // connaît les 2 cartes du bas
   }
 
@@ -334,6 +336,9 @@ function finManche(salonCode) {
     if (p.koboAuto && koboResultat !== 'rate') koboResultat = 'auto';
   }
 
+  // La partie est-elle terminée (un seul joueur non éliminé) ? Le jeu l'affiche APRÈS le récapitulatif de manche.
+  const actifsFin = salon.joueurs.filter(jj => !jj.eliminee);
+  const gagnantFin = actifsFin.length <= 1 ? (actifsFin[0] || salon.joueurs.slice().sort((a, b) => (a.score || 0) - (b.score || 0))[0]) : null;
   io.to(salonCode).emit('fin_manche', {
     scores,
     pointsCetteManche: pointsParJoueur,
@@ -342,6 +347,8 @@ function finManche(salonCode) {
     koboDeclarant: p.koboDeclarant,
     koboResultat,
     mancheNum: p.mancheNum,
+    partieTerminee: actifsFin.length <= 1,
+    gagnant: gagnantFin ? { id: gagnantFin.id, pseudo: gagnantFin.pseudo } : null,
   });
 
   // Vérifier fin de partie
