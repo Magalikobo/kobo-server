@@ -169,6 +169,7 @@ function demarrerPartie(salonCode) {
   if (!salon) return;
 
   if (salon.partie && salon.partie.timerTour) { clearTimeout(salon.partie.timerTour); }   // aucun minuteur de l'ancienne partie
+  salon.pretsRejouer = new Set();
   const deck = genererDeck();
   salon.etat = 'en_cours';
 
@@ -949,6 +950,24 @@ io.on('connection', (socket) => {
     console.log(`[invitation] ${expediteur.pseudo} → ${code} (salon ${salonCode})${codeReel && codeReel !== code ? ' [retrouvé par pseudo]' : ''}`);
   });
 
+  // ── REVANCHE : quand tous les joueurs du salon cliquent « Nouvelle partie », une nouvelle partie démarre dans le MÊME salon
+  socket.on('s_rejouer', () => {
+    const j = joueurs[socket.id];
+    if (!j || !j.salonCode) return;
+    const salon = salons[j.salonCode];
+    if (!salon || salon.etat === 'en_cours') return;
+    const connectes = salon.joueurs.filter(jj => io.sockets.sockets.get(jj.id));
+    if (connectes.length < 2) { socket.emit('rejouer_refuse', { msg: 'Votre adversaire a quitté le salon.' }); return; }
+    if (!salon.pretsRejouer) salon.pretsRejouer = new Set();
+    salon.pretsRejouer.add(socket.id);
+    if (connectes.every(jj => salon.pretsRejouer.has(jj.id))) {
+      salon.pretsRejouer = new Set();
+      demarrerPartie(j.salonCode);
+    } else {
+      io.to(j.salonCode).emit('rejouer_attente', { joueurId: socket.id, pseudo: j.pseudo });
+    }
+  });
+
   socket.on('s_quitter_salon', () => {
     quitterSalon(socket);
   });
@@ -1086,6 +1105,7 @@ io.on('connection', (socket) => {
     if (!salon) return;
 
     salon.joueurs = salon.joueurs.filter(jj => jj.id !== sock.id);
+    if (salon.pretsRejouer) salon.pretsRejouer.delete(sock.id);
     sock.leave(j.salonCode);
 
     if (salon.joueurs.length === 0) {
