@@ -13,7 +13,9 @@ async function demarrerServeur() {
     const app = express();
     const httpServer = createServer(app);
     const io = new Server(httpServer, {
-        cors: { origin: '*', methods: ['GET', 'POST'] }
+        cors: { origin: '*', methods: ['GET', 'POST'] },
+        // Une coupure courte (veille du téléphone, réseau) ne fait pas perdre la partie : même identifiant retrouvé
+        connectionStateRecovery: { maxDisconnectionDuration: 2 * 60 * 1000, skipMiddlewares: true },
     });
 
 // FILTRAGE DES PSEUDOS
@@ -100,7 +102,12 @@ const codeAmiIndex = {};
 const creationsEnCours = new Set();   // sockets dont la création de salon est en cours (anti-doublon)
 // Un code ami est comparé sans tenir compte des majuscules ni des espaces
 function normaliserCodeAmi(c) { return String(c || '').trim().toUpperCase(); }
-const DELAI_KOBO_MS = 2500;   // temps laissé au joueur qui vient de jouer pour déclarer Kobo, avant que le tour suivant ne commence
+const DELAI_KOBO_MS = 2500;
+const DUREE_TOUR_MS = parseInt(process.env.KOBO_TOUR_MS, 10) || 60000;           // temps pour jouer son tour
+const DUREE_TOUR_DECO_MS = parseInt(process.env.KOBO_TOUR_DECO_MS, 10) || 15000;  // tour d'un joueur déconnecté
+const DELAI_RECONNEXION_MS = parseInt(process.env.KOBO_RECO_MS, 10) || 90000;     // place gardée après une coupure
+const MAX_INACTIFS = 3;
+const DUREE_MEMO_MS = process.env.KOBO_MEMO_MS !== undefined ? parseInt(process.env.KOBO_MEMO_MS, 10) : 10000;   // + temps pour mémoriser les 2 cartes du bas                                                          // tours manqués d'affilée avant exclusion   // temps laissé au joueur qui vient de jouer pour déclarer Kobo, avant que le tour suivant ne commence
 
 // ═══════════════════════════════════════════════════════════
 // HELPERS
@@ -219,6 +226,140 @@ function demarrerPartie(salonCode) {
   console.log(`[${salonCode}] Partie démarrée — ${salon.joueurs.length} joueurs`);
   // Log des slots initiaux pour debug
   salon.joueurs.forEach(j => console.log(`  [slots] ${j.pseudo}:`, j.slots));
+  setTimeout(() => armerChrono(salonCode, DUREE_MEMO_MS), 900);   // + 10 s pour mémoriser les 2 cartes du bas
+}
+
+// ═══ FIABILITÉ : chrono de tour, joueurs inactifs, départs et coupures ═══
+function viderTimersSalon(salon) {
+  if (salon && salon.partie) {
+    if (salon.partie.timerAfk) { clearTimeout(salon.partie.timerAfk); salon.partie.timerAfk = null; }
+    if (salon.partie.timerTour) { clearTimeout(salon.partie.timerTour); salon.partie.timerTour = null; }
+  }
+}
+// Arme le chrono du joueur dont c'est le tour ; s'il ne joue pas à temps, le serveur joue à sa place
+function armerChrono(salonCode, extraMs) {
+  const salon = salons[salonCode];
+  if (!salon || !salon.partie || salon.etat !== 'en_cours') return;
+  const p = salon.partie;
+  if (p.timerAfk) { clearTimeout(p.timerAfk); p.timerAfk = null; }
+  const j = salon.joueurs[p.tourIdx];
+  if (!j) return;
+  const jg = joueurs[j.id] || j;   // fiche globale du joueur (c'est là que sont notés « déconnecté » et les tours manqués)
+  const delai = (jg.deconnecte ? DUREE_TOUR_DECO_MS : DUREE_TOUR_MS) + (extraMs || 0);
+  p.timerAfk = setTimeout(() => { p.timerAfk = null; jouerAutomatiquement(salonCode); }, delai);
+  io.to(salonCode).emit('chrono_tour', { joueurId: j.id, dureeMs: delai });
+}
+// Temps écoulé : le serveur pioche (si besoin) et défausse à la place du joueur, puis passe la main
+function jouerAutomatiquement(salonCode) {
+  const salon = salons[salonCode];
+  if (!salon || !salon.partie || salon.etat !== 'en_cours') return;
+  const p = salon.partie;
+  if (p.timerTour) return;   // fenêtre de Kobo en cours : le tour est déjà terminé
+  const j = salon.joueurs[p.tourIdx];
+  if (!j) return;
+  let carte = (p.carteEnMain && p.carteEnMain.joueurId === j.id) ? p.carteEnMain.carte : null;
+  if (!carte) {
+    if (p.deck.length === 0) {
+      const top = p.defausse.pop();
+      p.deck = [...p.defausse].reverse();
+      p.defausse = top ? [top] : [];
+      for (let i = p.deck.length - 1; i > 0; i--) { const k = Math.floor(Math.random() * (i + 1)); [p.deck[i], p.deck[k]] = [p.deck[k], p.deck[i]]; }
+    }
+    carte = p.deck.pop();
+  }
+  if (!carte) { prochainTour(salonCode); return; }
+  p.carteEnMain = null;
+  p.defausse.push(carte);
+  io.to(salonCode).emit('carte_defaussee', { joueurId: j.id, carte, defausseTop: carte, auto: true });
+  const jg = joueurs[j.id] || j;
+  jg.inactifs = (jg.inactifs || 0) + 1;   // compteur sur la fiche globale (remis à zéro quand le joueur joue)
+  io.to(salonCode).emit('joueur_inactif', { joueurId: j.id, pseudo: j.pseudo, nb: jg.inactifs, max: MAX_INACTIFS });
+  console.log(`[chrono] ${j.pseudo} : temps écoulé (${jg.inactifs}/${MAX_INACTIFS})`);
+  if (p.dernierTour) p.dernierTourJoue.add(j.id);
+  if (jg.inactifs >= MAX_INACTIFS) { retirerJoueurEnPartie(j.id, 'inactif'); return; }
+  prochainTour(salonCode);
+}
+function retirerJoueurEnPartie(id, raison) {
+  const j = joueurs[id];
+  if (!j || !j.salonCode) return;
+  io.to(j.salonCode).emit('joueur_expulse', { joueurId: id, pseudo: j.pseudo, raison });
+  quitterSalonId(id, io.sockets.sockets.get(id));
+}
+// Quitte un salon (volontairement, exclu, ou coupure non rattrapée) en gardant la partie cohérente
+function quitterSalonId(id, sock) {
+  const j = joueurs[id];
+  if (!j || !j.salonCode) return;
+  const code = j.salonCode;
+  const salon = salons[code];
+  if (!salon) { delete j.salonCode; return; }
+  const p = salon.partie;
+  const enPartie = salon.etat === 'en_cours' && !!p;
+  const idxQuit = salon.joueurs.findIndex(jj => jj.id === id);
+  const etaitSonTour = enPartie && idxQuit >= 0 && idxQuit === p.tourIdx;
+
+  salon.joueurs = salon.joueurs.filter(jj => jj.id !== id);
+  if (salon.pretsRejouer) salon.pretsRejouer.delete(id);
+  const s = sock || io.sockets.sockets.get(id);
+  if (s && s.leave) s.leave(code);
+  if (j.timerDeco) { clearTimeout(j.timerDeco); j.timerDeco = null; }
+
+  if (salon.joueurs.length === 0) {
+    viderTimersSalon(salon);
+    delete salons[code];
+    console.log(`[salon] ${code} supprimé (vide)`);
+  } else {
+    if (salon.hote === id) salon.hote = salon.joueurs[0].id;
+    if (enPartie) {
+      // Le Kobo d'un joueur qui part est annulé ; le tour est recalé sur le bon joueur
+      if (p.koboDeclarant === id) { p.koboDeclarant = null; p.dernierTour = false; p.dernierTourJoue = new Set(); }
+      if (idxQuit < p.tourIdx) p.tourIdx--;
+      else if (etaitSonTour) p.tourIdx = (idxQuit - 1 + salon.joueurs.length) % salon.joueurs.length;
+      if (p.tourIdx >= salon.joueurs.length || p.tourIdx < 0) p.tourIdx = 0;
+    }
+    io.to(code).emit('joueur_quitte', { joueurId: id, pseudo: j.pseudo, nouvelHote: salon.hote, salon: getSalonPublic(code) });
+    const actifs = salon.joueurs.filter(jj => !jj.eliminee);
+    if (salon.etat === 'en_cours' && actifs.length <= 1) {
+      const gagnant = actifs[0] || salon.joueurs[0];
+      viderTimersSalon(salon);
+      io.to(code).emit('fin_partie', { gagnant: { id: gagnant.id, pseudo: gagnant.pseudo, score: gagnant.score }, raison: 'abandon' });
+      salon.etat = 'terminee';
+      setTimeout(() => { delete salons[code]; }, 3000);
+    } else if (enPartie && etaitSonTour) {
+      viderTimersSalon(salon);
+      executerChangementTour(code);   // le joueur suivant prend la main tout de suite
+    }
+  }
+  delete j.salonCode;
+}
+// Coupure non rattrapée : après le délai, le joueur quitte réellement la partie
+function abandonApresCoupure(id) {
+  const j = joueurs[id];
+  if (!j) return;
+  console.log(`[coupure] ${j.pseudo} n'est pas revenu : il quitte la partie`);
+  quitterSalonId(id, null);
+  if (j.codeAmi && codeAmiIndex[j.codeAmi] && codeAmiIndex[j.codeAmi].socketId === id) delete codeAmiIndex[j.codeAmi];
+  delete joueurs[id];
+}
+// Au retour d'un joueur : il retrouve exactement l'état de sa partie
+function envoyerEtatPartie(socket) {
+  const j = joueurs[socket.id];
+  if (!j || !j.salonCode) return;
+  const salon = salons[j.salonCode];
+  if (!salon || !salon.partie) return;
+  const p = salon.partie;
+  const moi = salon.joueurs.find(jj => jj.id === socket.id);
+  if (!moi || !salon.joueurs[p.tourIdx]) return;
+  socket.emit('reprise_partie', {
+    reprise: true,
+    joueurs: salon.joueurs.map(jj => ({
+      id: jj.id, pseudo: jj.pseudo, avatar: jj.avatar || 'chien', score: jj.score || 0, eliminee: !!jj.eliminee, vous: jj.id === socket.id,
+      slotsAdv: jj.id === socket.id ? null : (jj.slots || []).map(c => (c === null ? 'SUPPRIMEE' : null)),
+    })),
+    slots: moi.slots || [], slotsVus: [...(moi.slotsVus || [])],
+    tourDe: salon.joueurs[p.tourIdx].id, defausseTop: p.defausse[p.defausse.length - 1] || null,
+    mancheNum: p.mancheNum, dernierTour: !!p.dernierTour, koboDeclarant: p.koboDeclarant || null,
+    carteEnMain: (p.carteEnMain && p.carteEnMain.joueurId === socket.id) ? p.carteEnMain : null,
+  });
 }
 
 function prochainTour(salonCode) {
@@ -226,6 +367,8 @@ function prochainTour(salonCode) {
   if (!salon || !salon.partie) return;
   const p = salon.partie;
   const idPrecedent = salon.joueurs[p.tourIdx].id;   // le joueur dont le tour se termine
+  if (p.timerAfk) { clearTimeout(p.timerAfk); p.timerAfk = null; }   // le tour est joué : plus de chrono
+  p.carteEnMain = null;
   // Comme en solo : quelques secondes pour déclarer Kobo en FIN de tour, AVANT que le tour suivant ne commence
   if (!p.dernierTour && io.sockets.sockets.get(idPrecedent)) {
     if (p.timerTour) clearTimeout(p.timerTour);
@@ -275,18 +418,23 @@ function executerChangementTour(salonCode) {
     nbCartesPioche: p.deck.length,
     scores: Object.fromEntries(salon.joueurs.map(jj => [jj.id, jj.score || 0])),
   });
+  armerChrono(salonCode);   // chrono du joueur qui commence
 }
 
 function finManche(salonCode) {
   const salon = salons[salonCode];
   if (!salon || !salon.partie) return;
   const p = salon.partie;
+  if (p.timerAfk) { clearTimeout(p.timerAfk); p.timerAfk = null; }   // la manche est finie : plus de chrono
+
+  // Seuls les joueurs encore en jeu comptent (un joueur éliminé garde de vieilles cartes qui ne doivent plus rien changer)
+  const participants = salon.joueurs.filter(j => !j.eliminee);
 
   // Calculer les scores
   const scores = {};
   const pointsParJoueur = {};
 
-  for (const j of salon.joueurs) {
+  for (const j of participants) {
     pointsParJoueur[j.id] = calculerPoints(j.slots.filter(c => c !== null));
   }
 
@@ -297,7 +445,7 @@ function finManche(salonCode) {
       .filter(([id]) => id !== p.koboDeclarant)
       .map(([, pts]) => pts));
 
-    for (const j of salon.joueurs) {
+    for (const j of participants) {
       if (j.id === p.koboDeclarant) {
         if (ptsDeclarant < minAutres) {
           scores[j.id] = 0; // Kobo réussi
@@ -311,18 +459,18 @@ function finManche(salonCode) {
       }
     }
   } else {
-    for (const j of salon.joueurs) scores[j.id] = pointsParJoueur[j.id];
+    for (const j of participants) scores[j.id] = pointsParJoueur[j.id];
   }
 
   // Appliquer les scores
-  for (const j of salon.joueurs) {
+  for (const j of participants) {
     j.score = (j.score || 0) + (scores[j.id] || 0);
     if (j.score >= 200) j.eliminee = true;
   }
 
   // Révéler toutes les cartes
   const revelation = {};
-  for (const j of salon.joueurs) revelation[j.id] = j.slots;
+  for (const j of participants) revelation[j.id] = j.slots;
 
   // Calculer le résultat du Kobo pour l'afficher côté client
   let koboResultat = null;
@@ -349,6 +497,7 @@ function finManche(salonCode) {
     koboResultat,
     mancheNum: p.mancheNum,
     partieTerminee: actifsFin.length <= 1,
+    eliminees: salon.joueurs.filter(jj => jj.eliminee).map(jj => jj.id),
     gagnant: gagnantFin ? { id: gagnantFin.id, pseudo: gagnantFin.pseudo } : null,
   });
 
@@ -401,12 +550,12 @@ function nouvelleManche(salonCode) {
 
   // Envoyer nouvel état
   for (const j of salon.joueurs) {
-    if (j.eliminee) continue;
     const socket = io.sockets.sockets.get(j.id);
     if (!socket) continue;
     socket.emit('nouvelle_manche', {
-      slots: j.slots,
-      slotsVus: [...j.slotsVus],
+      spectateur: !!j.eliminee,   // un joueur éliminé suit la partie en spectateur
+      slots: j.eliminee ? [] : j.slots,
+      slotsVus: j.eliminee ? [] : [...j.slotsVus],
       defausseTop: p.defausse[p.defausse.length - 1],
       nbCartesPioche: p.deck.length,
       tourDe: salon.joueurs[p.tourIdx].id,
@@ -414,6 +563,7 @@ function nouvelleManche(salonCode) {
       scores: Object.fromEntries(salon.joueurs.map(jj => [jj.id, { pseudo: jj.pseudo, avatar: jj.avatar||'chien', score: jj.score, eliminee: jj.eliminee }])),
     });
   }
+  setTimeout(() => armerChrono(salonCode, DUREE_MEMO_MS), 900);   // + 10 s pour mémoriser
 }
 
 // ═══════════════════════════════════════════════════════════
@@ -421,6 +571,22 @@ function nouvelleManche(salonCode) {
 // ═══════════════════════════════════════════════════════════
 
 io.on('connection', (socket) => {
+  // Connexion rétablie après une coupure (même identifiant) : le joueur reprend sa partie
+  if (socket.recovered) {
+    const jr = joueurs[socket.id];
+    if (jr && jr.deconnecte) {
+      if (jr.timerDeco) { clearTimeout(jr.timerDeco); jr.timerDeco = null; }
+      jr.deconnecte = false;
+      const code = jr.salonCode;
+      if (code && salons[code]) {
+        io.to(code).emit('joueur_reconnecte', { joueurId: socket.id, pseudo: jr.pseudo });
+        const pr = salons[code].partie;
+        if (pr && salons[code].joueurs[pr.tourIdx] && salons[code].joueurs[pr.tourIdx].id === socket.id && !pr.timerTour) armerChrono(code);   // chrono normal
+        setTimeout(() => envoyerEtatPartie(socket), 500);
+        console.log(`[reprise] ${jr.pseudo} est revenu dans sa partie`);
+      }
+    }
+  }
   console.log(`[+] Connexion : ${socket.id}`);
 
   // ── INSCRIPTION ──────────────────────────────────────────
@@ -429,7 +595,7 @@ io.on('connection', (socket) => {
     const res = await validerPseudoServeur(pseudo);
     if (!res.ok) { socket.emit('erreur', { msg: res.erreur }); return; }
     const av = avatar || 'chien';
-    joueurs[socket.id] = { id: socket.id, pseudo: res.pseudoFinal, codeAmi, avatar: av };
+    joueurs[socket.id] = Object.assign(joueurs[socket.id] || {}, { id: socket.id, pseudo: res.pseudoFinal, codeAmi, avatar: av });   // sans perdre son salon ni son état
     if (codeAmi) codeAmiIndex[codeAmi] = { socketId: socket.id, pseudo: res.pseudoFinal, avatar: av };
 
     // Récupération après reconnexion : mettre à jour l'id dans salon.joueurs
@@ -594,6 +760,7 @@ io.on('connection', (socket) => {
 
     const carte = p.deck.pop();
     p.koboFenetre = null;   // le joueur suivant a commencé : la fenêtre de Kobo de fin de tour est fermée
+    p.carteEnMain = { joueurId: socket.id, carte, origine: 'pioche' }; j.inactifs = 0;   // le serveur sait ce qu'il tient
     socket.emit('carte_piochee', {
       carte,
       nbCartesPioche: p.deck.length,
@@ -625,6 +792,7 @@ io.on('connection', (socket) => {
     const defausseRestante = p.defausse[p.defausse.length - 1] || null;
     // Envoyer au joueur qui pioche
     p.koboFenetre = null;
+    p.carteEnMain = { joueurId: socket.id, carte, origine: 'defausse' }; j.inactifs = 0;
     socket.emit('carte_defausse_piochee', {
       carte,
       defausseRestante,
@@ -977,16 +1145,28 @@ io.on('connection', (socket) => {
   });
 
   // ── PRÉSENCE : vérifier quels amis sont en ligne ─────────────────────
+  // Le joueur indique s'il est sur la page du multijoueur (c'est cela qui le rend « en ligne » pour ses amis)
+  socket.on('s_presence', ({ surPage }) => {
+    const jj = joueurs[socket.id];
+    if (jj) jj.surPageMulti = !!surPage;
+  });
   socket.on('s_verifier_presence', ({ codesAmis }) => {
     if (!Array.isArray(codesAmis)) return;
-    const enLigne = codesAmis.filter(code => {
+    const statuts = {}, enLigne = [];
+    codesAmis.forEach(code => {
       const info = codeAmiIndex[normaliserCodeAmi(code)];
-      if (!info) return false;
-      // Vérifier que le socket est toujours connecté
-      const sock = io.sockets.sockets.get(info.socketId);
-      return !!sock;
+      const sock = info ? io.sockets.sockets.get(info.socketId) : null;
+      const ami = sock ? joueurs[info.socketId] : null;
+      let st = 'hors-ligne';
+      if (ami) {
+        const salonAmi = ami.salonCode ? salons[ami.salonCode] : null;
+        if (salonAmi && salonAmi.etat === 'en_cours') st = 'en-partie';
+        else if (ami.surPageMulti) st = 'en-ligne';
+      }
+      statuts[code] = st;
+      if (st === 'en-ligne') enLigne.push(code);
     });
-    socket.emit('presence_amis', { enLigne });
+    socket.emit('presence_amis', { enLigne, statuts });
   });
 
   // ── POUVOIR 9 : regarder sa propre carte ──────────────────────────────
@@ -1088,9 +1268,22 @@ io.on('connection', (socket) => {
     prochainTour(j.salonCode);
   });
 
-  socket.on('disconnect', () => {
-    // Nettoyer l'index codeAmi
+  socket.on('disconnect', (reason) => {
     const j = joueurs[socket.id];
+    const salon = (j && j.salonCode) ? salons[j.salonCode] : null;
+    const volontaire = reason === 'client namespace disconnect' || reason === 'server namespace disconnect';
+    if (j && salon && salon.etat === 'en_cours' && !volontaire) {
+      // Coupure (veille du téléphone, réseau…) : on garde sa place un moment au lieu de l'exclure tout de suite
+      const id = socket.id;
+      j.deconnecte = true;
+      io.to(j.salonCode).emit('joueur_deconnecte', { joueurId: id, pseudo: j.pseudo, delai: DELAI_RECONNEXION_MS });
+      j.timerDeco = setTimeout(() => { const jj = joueurs[id]; if (jj && jj.deconnecte) abandonApresCoupure(id); }, DELAI_RECONNEXION_MS);
+      const p = salon.partie;
+      if (p && salon.joueurs[p.tourIdx] && salon.joueurs[p.tourIdx].id === id && !p.timerTour) armerChrono(j.salonCode);   // chrono court
+      console.log(`[coupure] ${j.pseudo} (${reason}) : place gardée ${DELAI_RECONNEXION_MS / 1000} s`);
+      return;
+    }
+    // Nettoyer l'index codeAmi
     if (j && j.codeAmi && codeAmiIndex[j.codeAmi] && codeAmiIndex[j.codeAmi].socketId === socket.id) delete codeAmiIndex[j.codeAmi];
     quitterSalon(socket);
     delete joueurs[socket.id];
@@ -1098,46 +1291,7 @@ io.on('connection', (socket) => {
     console.log(`[-] Déconnexion : ${socket.id}`);
   });
 
-  function quitterSalon(sock) {
-    const j = joueurs[sock.id];
-    if (!j || !j.salonCode) return;
-    const salon = salons[j.salonCode];
-    if (!salon) return;
-
-    salon.joueurs = salon.joueurs.filter(jj => jj.id !== sock.id);
-    if (salon.pretsRejouer) salon.pretsRejouer.delete(sock.id);
-    sock.leave(j.salonCode);
-
-    if (salon.joueurs.length === 0) {
-      // Supprimer le salon vide
-      delete salons[j.salonCode];
-      console.log(`[salon] ${j.salonCode} supprimé (vide)`);
-    } else {
-      // Passer l'hôte si nécessaire
-      if (salon.hote === sock.id) {
-        salon.hote = salon.joueurs[0].id;
-      }
-      io.to(j.salonCode).emit('joueur_quitte', {
-        joueurId: sock.id,
-        pseudo: j.pseudo,
-        nouvelHote: salon.hote,
-        salon: getSalonPublic(j.salonCode),
-      });
-
-      // Si partie en cours et un seul joueur restant
-      if (salon.etat === 'en_cours' && salon.joueurs.filter(jj => !jj.eliminee).length <= 1) {
-        const gagnant = salon.joueurs[0];
-        io.to(j.salonCode).emit('fin_partie', {
-          gagnant: { id: gagnant.id, pseudo: gagnant.pseudo, score: gagnant.score },
-          raison: 'abandon',
-        });
-        salon.etat = 'terminee';
-        // Supprimer le salon après un délai pour laisser le message arriver
-        setTimeout(() => { delete salons[j.salonCode]; }, 3000);
-      }
-    }
-    delete j.salonCode;
-  }
+  function quitterSalon(sock) { quitterSalonId(sock.id, sock); }
 });
 
 // ═══════════════════════════════════════════════════════════
